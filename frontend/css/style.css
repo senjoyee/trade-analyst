@@ -64,6 +64,12 @@
     --duration-slow: 400ms;
 }
 
+/* ─── Hidden attribute fix ────────────────────────────── */
+/* Ensures the 'hidden' HTML attribute works even when CSS sets display */
+[hidden] {
+    display: none !important;
+}
+
 /* ─── Reset & Base ───────────────────────────────────── */
 *, *::before, *::after {
     box-sizing: border-box;
@@ -171,6 +177,7 @@ body {
     letter-spacing: -0.02em;
     background: linear-gradient(135deg, var(--text-primary), var(--accent-violet));
     -webkit-background-clip: text;
+    background-clip: text;
     -webkit-text-fill-color: transparent;
 }
 
@@ -284,11 +291,17 @@ body {
 .upload-zone__title {
     font-size: 1.25rem;
     font-weight: 600;
+    color: var(--text-primary);
 }
 
 .upload-zone__subtitle {
     color: var(--text-secondary);
     font-size: 0.9rem;
+}
+
+.upload-zone__icon {
+    color: var(--accent-indigo);
+    opacity: 0.8;
 }
 
 /* ─── Buttons ────────────────────────────────────────── */
@@ -341,6 +354,7 @@ body {
     font-weight: 700;
     background: linear-gradient(135deg, var(--accent-indigo), var(--accent-cyan));
     -webkit-background-clip: text;
+    background-clip: text;
     -webkit-text-fill-color: transparent;
 }
 
