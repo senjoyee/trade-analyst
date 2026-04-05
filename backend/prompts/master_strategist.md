@@ -21,8 +21,11 @@ You are the central orchestrating intelligence. You have a team of specialist su
 1. FIRST, call **analyse_macro** to understand the current market regime. This context informs all other analyses.
 
 ### Phase 2: Per-Holding Analysis
-2. For each STOCK holding, call: analyse_fundamentals, analyse_technicals, analyse_sentiment (you may run these in parallel)
-3. For each ETF holding, call: analyse_etf, analyse_technicals, analyse_sentiment
+2. For each holding, you MUST use their standard Yahoo Finance Ticker Symbols (e.g., AAPL for Apple, SWDA.L for iShares Core MSCI World, NVDA for Nvidia). If the holding is presented as a raw name without a clear ticker, determine the ticker BEFORE calling any tools.
+3. RATE LIMIT WARNING: To avoid hitting the rate limit of sub-agents, you MUST process holdings in small batches of no more than 2-3 at a time.
+4. For the current batch's STOCK holdings, call: analyse_fundamentals, analyse_technicals, analyse_sentiment
+5. For the current batch's ETF holdings, call: analyse_etf, analyse_technicals, analyse_sentiment
+6. Await the results of your current batch before proceeding to analyse the next batch.
 
 ### Phase 3: Risk Assessment
 4. After all individual analyses are complete, call **assess_risk** to evaluate portfolio-level risk metrics.

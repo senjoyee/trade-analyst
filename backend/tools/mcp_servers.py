@@ -44,9 +44,11 @@ def create_fmp_mcp_server() -> MCPServerSse:
     logger.info(f"Creating FMP MCP server connection: {FMP_MCP_URL}")
 
     return MCPServerSse(
-        url=url,
-        headers=headers,
-        timeout=30,
+        params={
+            "url": url,
+            "headers": headers,
+            "timeout": 30,
+        }
     )
 
 
