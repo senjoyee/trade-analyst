@@ -22,6 +22,16 @@ MODEL_EXTRACTION = "gpt-5.4-mini"      # All specialist / data-extraction agents
 FMP_API_KEY = os.getenv("FMP_API_KEY", "")
 FMP_BASE_URL = "https://financialmodelingprep.com/api/v3"
 
+# ─── FMP MCP Server ──────────────────────────────────────
+# The FMP MCP server provides 253+ financial tools via MCP protocol.
+# Hosted instance (no infra needed) or self-host via npm/Docker.
+FMP_MCP_URL = os.getenv(
+    "FMP_MCP_URL",
+    "https://financial-modeling-prep-mcp-server-production.up.railway.app/mcp"
+)
+# Tool sets to enable on the FMP MCP server (static mode for self-hosted)
+FMP_MCP_TOOL_SETS = os.getenv("FMP_MCP_TOOL_SETS", "")
+
 # ─── Application ──────────────────────────────────────────
 APP_HOST = os.getenv("APP_HOST", "0.0.0.0")
 APP_PORT = int(os.getenv("APP_PORT", "8000"))

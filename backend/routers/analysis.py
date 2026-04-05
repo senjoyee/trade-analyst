@@ -49,12 +49,12 @@ async def _run_analysis_task(task_id: str, file_path: str):
             "data": {
                 "task_id": task_id,
                 "status": "analysing",
-                "message": f"Analysing {len(portfolio.holdings)} holdings...",
+                "message": f"Analysing {len(portfolio.holdings)} holdings via Agent-as-Tool pipeline...",
                 "portfolio_summary": portfolio.summary(),
             }
         }))
 
-        # Run orchestrator
+        # Run orchestrator (Agent-as-Tool pattern)
         _analysis_store[task_id]["status"] = "analysing"
         orchestrator = PortfolioOrchestrator(progress_callback=_progress_callback)
         result = await orchestrator.run_full_analysis(portfolio)

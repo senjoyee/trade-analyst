@@ -1,10 +1,14 @@
 """
-Portfolio Orchestrator — fan-out/fan-in pattern for parallel agent execution.
+Portfolio Orchestrator — Agent-as-Tool pattern with FMP MCP integration.
 
-Execution order:
-1. [PARALLEL] Macro Agent + per-stock agents (Fundamental, Technical, Sentiment) + ETF agents
-2. [SEQUENTIAL] Risk Assessment Agent (needs all individual results)
-3. [SEQUENTIAL] Master Strategist (needs everything)
+The orchestrator is now much simpler: it hands the portfolio data to the
+Master Strategist, which autonomously decides which sub-agents to invoke.
+
+The orchestrator manages:
+1. MCP server lifecycle (connect/disconnect)
+2. Building the portfolio brief for the strategist
+3. Progress reporting via WebSocket
+4. Error handling and graceful degradation
 """
 
 import asyncio
@@ -13,278 +17,186 @@ import logging
 from datetime import datetime
 from typing import Callable, Optional
 
-from agents import Runner
+from agents import Runner, RunConfig
 
 from backend.models.portfolio import Portfolio, Holding, HoldingType
-from backend.models.agent_outputs import (
-    FundamentalAnalysis,
-    TechnicalAnalysis,
-    NewsSentimentAnalysis,
-    MacroGeopoliticalAnalysis,
-    ETFAnalysis,
-    RiskAssessment,
-    PortfolioRecommendation,
-    StockAnalysisResult,
-    FullAnalysisResult,
-)
-from backend.agents.fundamental import fundamental_agent
-from backend.agents.technical import technical_agent
-from backend.agents.news_sentiment import news_sentiment_agent
-from backend.agents.macro_geopolitical import macro_geopolitical_agent
-from backend.agents.etf_decomposer import etf_decomposer_agent
-from backend.agents.risk_assessor import risk_assessor_agent
-from backend.agents.master_strategist import master_strategist_agent
+from backend.models.agent_outputs import FullAnalysisResult, PortfolioRecommendation
+from backend.agents.master_strategist import create_master_strategist
+from backend.tools.mcp_servers import get_fmp_mcp
 
 logger = logging.getLogger(__name__)
 
 
 class PortfolioOrchestrator:
     """
-    Orchestrates the multi-agent analysis pipeline.
-    Manages parallel execution and progress reporting.
+    Orchestrates the multi-agent analysis pipeline using Agent-as-Tool pattern.
+
+    The Master Strategist (GPT-5.4) is the central intelligence — it decides
+    which sub-agents to call, when, and how to synthesise the results.
     """
 
     def __init__(self, progress_callback: Optional[Callable] = None):
         self.progress_callback = progress_callback
-        self._total_steps = 0
-        self._completed_steps = 0
 
-    async def _report_progress(self, stage: str, detail: str):
+    async def _report_progress(self, stage: str, detail: str, pct: int = 0):
         """Send progress update to the callback (for WebSocket streaming)."""
-        self._completed_steps += 1
         progress = {
             "stage": stage,
             "detail": detail,
-            "completed": self._completed_steps,
-            "total": self._total_steps,
-            "pct": round((self._completed_steps / max(self._total_steps, 1)) * 100),
+            "pct": pct,
             "timestamp": datetime.now().isoformat(),
         }
-        logger.info(f"[{progress['pct']}%] {stage}: {detail}")
+        logger.info(f"[{pct}%] {stage}: {detail}")
         if self.progress_callback:
             await self.progress_callback(progress)
 
-    async def _analyse_stock(self, holding: Holding) -> StockAnalysisResult:
-        """Run Fundamental, Technical, and Sentiment agents for a single stock."""
-        ticker = holding.ticker
-        result = StockAnalysisResult(
-            ticker=ticker,
-            name=holding.name,
-            holding_type=holding.holding_type.value,
+    def _build_portfolio_brief(self, portfolio: Portfolio) -> str:
+        """
+        Build a comprehensive portfolio brief for the Master Strategist.
+
+        This gives the strategist all the context it needs to decide which
+        agents to invoke and in what order.
+        """
+        sections = []
+        sections.append(f"# Portfolio Analysis Request — {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+
+        # Overview
+        sections.append("## Portfolio Overview")
+        sections.append(f"- **Total Value:** £{portfolio.total_value:,.2f}")
+        sections.append(f"- **Holdings:** {len(portfolio.holdings)} ({portfolio.num_stocks} stocks, {portfolio.num_etfs} ETFs)")
+        sections.append("")
+
+        # Holdings table
+        sections.append("## Holdings Detail")
+        sections.append("| # | Ticker | Name | Type | Value (£) | Allocation % | P/L % |")
+        sections.append("|---|--------|------|------|-----------|-------------|-------|")
+
+        for i, h in enumerate(portfolio.holdings, 1):
+            pnl_marker = "📈" if h.profit_loss_pct >= 0 else "📉"
+            sections.append(
+                f"| {i} | **{h.ticker}** | {h.name} | {h.holding_type.value} | "
+                f"{h.current_value:,.2f} | {h.allocation_pct}% | "
+                f"{pnl_marker} {h.profit_loss_pct:+.1f}% |"
+            )
+
+        sections.append("")
+
+        # Stocks list (for ETF overlap check)
+        stocks = [h for h in portfolio.holdings if h.holding_type != HoldingType.ETF]
+        if stocks:
+            stock_tickers = ", ".join(h.ticker for h in stocks)
+            sections.append(f"**Individual stocks in portfolio:** {stock_tickers}")
+            sections.append("")
+
+        # Risk context
+        sections.append("## Risk Context for Assessment")
+        weights_str = ", ".join(
+            f"{h.ticker}:{h.allocation_pct / 100:.4f}" for h in portfolio.holdings
+        )
+        sections.append(f"- **Weights (ticker:weight):** {weights_str}")
+        sections.append(f"- **Top holding:** {portfolio.holdings[0].ticker} at {portfolio.holdings[0].allocation_pct}%")
+        sections.append("")
+
+        # Instructions
+        sections.append("## Instructions")
+        sections.append(
+            "Please execute your full analysis pipeline: "
+            "(1) macro analysis, "
+            "(2) per-holding analysis (fundamentals, technicals, sentiment for stocks; "
+            "ETF analysis, technicals, sentiment for ETFs), "
+            "(3) portfolio risk assessment, "
+            "(4) synthesise into final recommendations."
         )
 
-        # Run three agents in parallel for this stock
-        prompt = f"Analyse the stock {ticker} ({holding.name}). Current value: {holding.current_value}, P/L: {holding.profit_loss_pct}%."
-
-        tasks = [
-            Runner.run(fundamental_agent, prompt),
-            Runner.run(technical_agent, f"Perform technical analysis on {ticker}"),
-            Runner.run(news_sentiment_agent, f"Analyse recent news and sentiment for {ticker} ({holding.name})"),
-        ]
-
-        try:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-
-            # Fundamental
-            if not isinstance(results[0], Exception):
-                result.fundamental = results[0].final_output
-                await self._report_progress("Fundamental", f"✅ {ticker} — {result.fundamental.valuation_verdict}")
-            else:
-                logger.error(f"Fundamental analysis failed for {ticker}: {results[0]}")
-                await self._report_progress("Fundamental", f"⚠️ {ticker} — analysis failed")
-
-            # Technical
-            if not isinstance(results[1], Exception):
-                result.technical = results[1].final_output
-                await self._report_progress("Technical", f"✅ {ticker} — {result.technical.technical_verdict}")
-            else:
-                logger.error(f"Technical analysis failed for {ticker}: {results[1]}")
-                await self._report_progress("Technical", f"⚠️ {ticker} — analysis failed")
-
-            # Sentiment
-            if not isinstance(results[2], Exception):
-                result.sentiment = results[2].final_output
-                await self._report_progress("Sentiment", f"✅ {ticker} — {result.sentiment.overall_sentiment}")
-            else:
-                logger.error(f"Sentiment analysis failed for {ticker}: {results[2]}")
-                await self._report_progress("Sentiment", f"⚠️ {ticker} — analysis failed")
-
-        except Exception as e:
-            logger.error(f"Parallel agent execution failed for {ticker}: {e}")
-
-        return result
-
-    async def _analyse_etf(self, holding: Holding, stock_tickers: list[str]) -> StockAnalysisResult:
-        """Run ETF Decomposition + Sentiment agents for an ETF holding."""
-        ticker = holding.ticker
-        result = StockAnalysisResult(
-            ticker=ticker,
-            name=holding.name,
-            holding_type="etf",
-        )
-
-        stock_list = ", ".join(stock_tickers)
-        etf_prompt = (
-            f"Analyse the ETF {ticker} ({holding.name}). "
-            f"The user's portfolio also contains these individual stocks: {stock_list}. "
-            f"Check for any overlap between the ETF's holdings and these stocks."
-        )
-        sentiment_prompt = f"Analyse recent news and sentiment for the ETF {ticker} ({holding.name})"
-
-        tasks = [
-            Runner.run(etf_decomposer_agent, etf_prompt),
-            Runner.run(news_sentiment_agent, sentiment_prompt),
-        ]
-
-        try:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-
-            if not isinstance(results[0], Exception):
-                result.etf = results[0].final_output
-                await self._report_progress("ETF Decomposition", f"✅ {ticker} — {result.etf.category}")
-            else:
-                logger.error(f"ETF decomposition failed for {ticker}: {results[0]}")
-                await self._report_progress("ETF Decomposition", f"⚠️ {ticker} — analysis failed")
-
-            if not isinstance(results[1], Exception):
-                result.sentiment = results[1].final_output
-                await self._report_progress("Sentiment", f"✅ {ticker} — {result.sentiment.overall_sentiment}")
-            else:
-                logger.error(f"ETF sentiment analysis failed for {ticker}: {results[1]}")
-
-        except Exception as e:
-            logger.error(f"ETF analysis failed for {ticker}: {e}")
-
-        return result
+        return "\n".join(sections)
 
     async def run_full_analysis(self, portfolio: Portfolio) -> FullAnalysisResult:
         """
         Execute the complete multi-agent analysis pipeline.
 
-        Phase 1 (parallel): Macro + per-holding analyses
-        Phase 2 (sequential): Risk assessment
-        Phase 3 (sequential): Master strategist synthesis
+        The Master Strategist autonomously orchestrates all sub-agents.
         """
-        stocks = [h for h in portfolio.holdings if h.holding_type != HoldingType.ETF]
-        etfs = [h for h in portfolio.holdings if h.holding_type == HoldingType.ETF]
-        stock_tickers = [h.ticker for h in stocks]
-
-        # Calculate total steps for progress tracking
-        # Each stock = 3 agents, each ETF = 2 agents, + 1 macro + 1 risk + 1 strategist
-        self._total_steps = (len(stocks) * 3) + (len(etfs) * 2) + 3
-        self._completed_steps = 0
-
         full_result = FullAnalysisResult(
             portfolio_summary=portfolio.summary(),
         )
 
-        # ═══════════════════════════════════════════════════════
-        #  PHASE 1: Parallel execution — Macro + Individual Holdings
-        # ═══════════════════════════════════════════════════════
-        await self._report_progress("Orchestrator", f"Starting analysis of {len(portfolio.holdings)} holdings...")
-
-        # Macro analysis (runs once)
-        macro_task = Runner.run(
-            macro_geopolitical_agent,
-            "Provide a comprehensive analysis of current macroeconomic conditions and geopolitical risks affecting global equity markets."
+        await self._report_progress(
+            "Orchestrator",
+            f"🚀 Starting analysis of {len(portfolio.holdings)} holdings...",
+            5,
         )
 
-        # Stock analyses (parallel per-stock, each stock running 3 agents in parallel)
-        stock_tasks = [self._analyse_stock(h) for h in stocks]
+        # Build the portfolio brief
+        brief = self._build_portfolio_brief(portfolio)
 
-        # ETF analyses
-        etf_tasks = [self._analyse_etf(h, stock_tickers) for h in etfs]
+        await self._report_progress(
+            "Orchestrator",
+            "📋 Portfolio brief compiled. Waking up the Master Strategist...",
+            10,
+        )
 
-        # Run everything in parallel
-        all_tasks = [macro_task] + stock_tasks + etf_tasks
-        all_results = await asyncio.gather(*all_tasks, return_exceptions=True)
+        # Try to connect with FMP MCP server, fall back to local tools
+        try:
+            async with get_fmp_mcp() as fmp_server:
+                await self._report_progress(
+                    "MCP",
+                    "🔌 Connected to FMP MCP Server (253+ financial tools)",
+                    15,
+                )
+                strategist = create_master_strategist(mcp_servers=[fmp_server])
+                result = await self._run_strategist(strategist, brief)
 
-        # Extract macro result
-        if not isinstance(all_results[0], Exception):
-            full_result.macro_analysis = all_results[0].final_output
-            await self._report_progress("Macro Analysis", "✅ Macro & geopolitical assessment complete")
+        except Exception as mcp_error:
+            logger.warning(f"FMP MCP server unavailable, using local tools: {mcp_error}")
+            await self._report_progress(
+                "MCP",
+                "⚠️ FMP MCP unavailable — using local tools (limited data)",
+                15,
+            )
+            strategist = create_master_strategist(mcp_servers=None)
+            result = await self._run_strategist(strategist, brief)
+
+        # Store the recommendation
+        if result:
+            full_result.recommendation = result
+            await self._report_progress(
+                "Complete",
+                "🎉 Analysis complete! Recommendations ready.",
+                100,
+            )
         else:
-            logger.error(f"Macro analysis failed: {all_results[0]}")
-            await self._report_progress("Macro Analysis", "⚠️ Macro analysis failed")
-
-        # Collect all holding analyses
-        for i, res in enumerate(all_results[1:]):
-            if not isinstance(res, Exception):
-                full_result.holdings_analyses.append(res)
-
-        # ═══════════════════════════════════════════════════════
-        #  PHASE 2: Risk Assessment (needs all individual results)
-        # ═══════════════════════════════════════════════════════
-        all_tickers = [h.ticker for h in portfolio.holdings]
-        weights_str = ",".join([f"{h.ticker}:{h.allocation_pct / 100:.4f}" for h in portfolio.holdings])
-
-        risk_prompt = (
-            f"Assess the risk profile of this portfolio:\n"
-            f"Holdings: {', '.join(all_tickers)}\n"
-            f"Weights (ticker:weight): {weights_str}\n"
-            f"Total portfolio value: {portfolio.total_value}\n"
-            f"Number of holdings: {len(portfolio.holdings)}\n"
-            f"Top holding allocation: {portfolio.holdings[0].allocation_pct}% in {portfolio.holdings[0].ticker}\n"
-        )
-
-        try:
-            risk_result = await Runner.run(risk_assessor_agent, risk_prompt)
-            full_result.risk_assessment = risk_result.final_output
-            await self._report_progress("Risk Assessment", "✅ Portfolio risk assessment complete")
-        except Exception as e:
-            logger.error(f"Risk assessment failed: {e}")
-            await self._report_progress("Risk Assessment", "⚠️ Risk assessment failed")
-
-        # ═══════════════════════════════════════════════════════
-        #  PHASE 3: Master Strategist Synthesis
-        # ═══════════════════════════════════════════════════════
-        strategist_input = self._compile_strategist_input(portfolio, full_result)
-
-        try:
-            strategist_result = await Runner.run(master_strategist_agent, strategist_input)
-            full_result.recommendation = strategist_result.final_output
-            await self._report_progress("Master Strategist", "✅ Final recommendations ready!")
-        except Exception as e:
-            logger.error(f"Master strategist failed: {e}")
-            await self._report_progress("Master Strategist", "⚠️ Strategy synthesis failed")
+            await self._report_progress(
+                "Error",
+                "❌ Master Strategist failed to produce recommendations.",
+                100,
+            )
 
         return full_result
 
-    def _compile_strategist_input(self, portfolio: Portfolio, result: FullAnalysisResult) -> str:
-        """Compile all agent outputs into a comprehensive brief for the Master Strategist."""
-        sections = []
-        sections.append(f"# Portfolio Analysis Brief — {datetime.now().strftime('%Y-%m-%d')}\n")
-        sections.append(f"## Portfolio Overview")
-        sections.append(f"Total Value: {portfolio.total_value}")
-        sections.append(f"Holdings: {len(portfolio.holdings)} ({portfolio.num_stocks} stocks, {portfolio.num_etfs} ETFs)\n")
+    async def _run_strategist(
+        self,
+        strategist,
+        brief: str,
+    ) -> Optional[PortfolioRecommendation]:
+        """Run the Master Strategist agent with the portfolio brief."""
+        try:
+            await self._report_progress(
+                "Master Strategist",
+                "🧠 GPT-5.4 is orchestrating specialist agents...",
+                20,
+            )
 
-        # Macro context
-        if result.macro_analysis:
-            sections.append("## Macroeconomic & Geopolitical Context")
-            sections.append(result.macro_analysis.model_dump_json(indent=2))
-            sections.append("")
+            result = await Runner.run(
+                strategist,
+                brief,
+            )
 
-        # Per-holding analyses
-        sections.append("## Individual Holdings Analysis")
-        for analysis in result.holdings_analyses:
-            sections.append(f"\n### {analysis.ticker} ({analysis.name}) — {analysis.holding_type}")
-            # Find allocation
-            holding = next((h for h in portfolio.holdings if h.ticker == analysis.ticker), None)
-            if holding:
-                sections.append(f"Allocation: {holding.allocation_pct}% | Value: {holding.current_value} | P/L: {holding.profit_loss_pct}%")
+            if result and result.final_output:
+                return result.final_output
+            else:
+                logger.error("Master Strategist returned no output")
+                return None
 
-            if analysis.fundamental:
-                sections.append(f"**Fundamental:** {analysis.fundamental.model_dump_json()}")
-            if analysis.technical:
-                sections.append(f"**Technical:** {analysis.technical.model_dump_json()}")
-            if analysis.sentiment:
-                sections.append(f"**Sentiment:** {analysis.sentiment.model_dump_json()}")
-            if analysis.etf:
-                sections.append(f"**ETF Analysis:** {analysis.etf.model_dump_json()}")
-
-        # Risk assessment
-        if result.risk_assessment:
-            sections.append("\n## Portfolio Risk Assessment")
-            sections.append(result.risk_assessment.model_dump_json(indent=2))
-
-        return "\n".join(sections)
+        except Exception as e:
+            logger.error(f"Master Strategist execution failed: {e}", exc_info=True)
+            return None
