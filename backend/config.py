@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 # Load .env file from project root
 PROJECT_ROOT = Path(__file__).parent.parent
-load_dotenv(PROJECT_ROOT / ".env")
+load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 # ─── OpenAI ───────────────────────────────────────────────
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -42,6 +42,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 CACHE_DB_PATH = DATA_DIR / "cache.db"
 PROMPTS_DIR = Path(__file__).parent / "prompts"
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
+LOGS_DIR = PROJECT_ROOT / "logs"
 
 # ─── Cache TTLs (seconds) ────────────────────────────────
 CACHE_TTL_PRICE = 3600           # 1 hour for price data

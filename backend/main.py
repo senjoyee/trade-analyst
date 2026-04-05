@@ -4,6 +4,7 @@ Serves the backend API and the frontend static files.
 """
 
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 
@@ -12,15 +13,22 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.config import APP_HOST, APP_PORT, LOG_LEVEL, FRONTEND_DIR, DATA_DIR
+from backend.config import APP_HOST, APP_PORT, LOG_LEVEL, FRONTEND_DIR, DATA_DIR, LOGS_DIR
 from backend.routers.analysis import router as analysis_router
 from backend.routers.ws import router as ws_router
 
 # ─── Logging ──────────────────────────────────────────────
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+log_file = LOGS_DIR / "app.log"
+
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL.upper(), logging.INFO),
     format="%(asctime)s │ %(name)-30s │ %(levelname)-7s │ %(message)s",
     datefmt="%H:%M:%S",
+    handlers=[
+        logging.StreamHandler(),
+        RotatingFileHandler(log_file, maxBytes=10485760, backupCount=5, encoding="utf-8")
+    ]
 )
 logger = logging.getLogger(__name__)
 
