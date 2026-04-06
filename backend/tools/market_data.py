@@ -6,11 +6,53 @@ Exposed as @function_tool for the OpenAI Agents SDK.
 import logging
 import aiohttp
 import yfinance as yf
+from datetime import datetime, timedelta
 from agents import function_tool
 from backend.config import FMP_API_KEY, FMP_BASE_URL, CACHE_TTL_PRICE, CACHE_TTL_FUNDAMENTALS
 from backend.tools.cache import cache_get, cache_set
 
 logger = logging.getLogger(__name__)
+
+_TICKER_ALIASES = {
+    "IUSN.L": ["IUSN.L", "IUSN", "IUSN-GB"],
+    "SWDA.L": ["SWDA.L", "SWDA", "IWDA.L"],
+    "EIMI.L": ["EIMI.L", "EIMI"],
+    "AGGG.L": ["AGGG.L", "AGGG"],
+    "IWDP.L": ["IWDP.L", "IWDP"],
+}
+
+
+def _ticker_candidates(ticker: str) -> list[str]:
+    """Return candidate ticker symbols for fallbacks across providers."""
+    normalized = (ticker or "").strip().upper()
+    if not normalized:
+        return []
+
+    candidates: list[str] = []
+    for candidate in [normalized, normalized.replace(".", "-"), normalized.replace("-", ".")]:
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    for alias in _TICKER_ALIASES.get(normalized, []):
+        if alias not in candidates:
+            candidates.append(alias)
+
+    return candidates
+
+
+def _period_to_from_date(period: str) -> str:
+    """Map yfinance-like period strings to an ISO start date for FMP endpoints."""
+    now = datetime.utcnow()
+    mapping_days = {
+        "1mo": 31,
+        "3mo": 93,
+        "6mo": 186,
+        "1y": 366,
+        "2y": 731,
+        "5y": 1827,
+    }
+    days = mapping_days.get(period, 186)
+    return (now - timedelta(days=days)).date().isoformat()
 
 
 # ═══════════════════════════════════════════════════════════
@@ -34,7 +76,10 @@ async def _fmp_get(endpoint: str, params: dict | None = None) -> dict | list | N
                 if resp.status == 200:
                     return await resp.json()
                 else:
-                    logger.warning(f"FMP API error {resp.status} for {endpoint}")
+                    if resp.status in (401, 403, 429):
+                        logger.info(f"FMP API status {resp.status} for {endpoint}")
+                    else:
+                        logger.warning(f"FMP API error {resp.status} for {endpoint}")
                     return None
     except Exception as e:
         logger.error(f"FMP request failed: {e}")
@@ -264,35 +309,78 @@ async def get_price_history(ticker: str, period: str = "6mo") -> str:
     if cached:
         return str(cached)
 
-    try:
-        stock = yf.Ticker(ticker)
-        hist = stock.history(period=period)
-        if hist.empty:
-            return f"No price history available for {ticker}"
+    # Try yfinance across candidate symbol forms first.
+    for candidate in _ticker_candidates(ticker):
+        try:
+            stock = yf.Ticker(candidate)
+            hist = stock.history(period=period)
+            if hist is None or hist.empty:
+                continue
 
-        # Convert to serializable format
+            records = []
+            for date, row in hist.iterrows():
+                records.append({
+                    "date": str(date.date()),
+                    "open": round(row["Open"], 2),
+                    "high": round(row["High"], 2),
+                    "low": round(row["Low"], 2),
+                    "close": round(row["Close"], 2),
+                    "volume": int(row["Volume"]),
+                })
+
+            result = {
+                "ticker": ticker,
+                "resolved_symbol": candidate,
+                "period": period,
+                "data_points": len(records),
+                "latest_price": records[-1]["close"] if records else 0,
+                "prices": records[-60:],
+            }
+            await cache_set("price_history", f"{ticker}_{period}", result, CACHE_TTL_PRICE)
+            return str(result)
+        except Exception:
+            continue
+
+    # Fallback to FMP historical prices if yfinance has no usable ticker.
+    from_date = _period_to_from_date(period)
+    for candidate in _ticker_candidates(ticker):
+        fmp_data = await _fmp_get(
+            f"historical-price-full/{candidate}",
+            {"from": from_date, "serietype": "line"},
+        )
+        historical = fmp_data.get("historical") if isinstance(fmp_data, dict) else None
+        if not historical:
+            continue
+
         records = []
-        for date, row in hist.iterrows():
+        for row in reversed(historical):
+            close = row.get("close")
+            if close is None:
+                continue
             records.append({
-                "date": str(date.date()),
-                "open": round(row["Open"], 2),
-                "high": round(row["High"], 2),
-                "low": round(row["Low"], 2),
-                "close": round(row["Close"], 2),
-                "volume": int(row["Volume"]),
+                "date": row.get("date"),
+                "open": round(row.get("open", close), 2),
+                "high": round(row.get("high", close), 2),
+                "low": round(row.get("low", close), 2),
+                "close": round(close, 2),
+                "volume": int(row.get("volume", 0) or 0),
             })
+
+        if not records:
+            continue
 
         result = {
             "ticker": ticker,
+            "resolved_symbol": candidate,
             "period": period,
             "data_points": len(records),
-            "latest_price": records[-1]["close"] if records else 0,
-            "prices": records[-60:],  # Last 60 data points to keep response manageable
+            "latest_price": records[-1]["close"],
+            "prices": records[-60:],
         }
         await cache_set("price_history", f"{ticker}_{period}", result, CACHE_TTL_PRICE)
         return str(result)
-    except Exception as e:
-        return f"Error fetching price history for {ticker}: {e}"
+
+    return f"No price history available for {ticker}"
 
 
 @function_tool

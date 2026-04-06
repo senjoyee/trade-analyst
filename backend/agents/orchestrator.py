@@ -1,14 +1,14 @@
 """
-Portfolio Orchestrator — Agent-as-Tool pattern with FMP MCP integration.
+Portfolio Orchestrator — Agent-as-Tool pattern with strict FMP MCP dependency.
 
-The orchestrator is now much simpler: it hands the portfolio data to the
-Master Strategist, which autonomously decides which sub-agents to invoke.
+The orchestrator hands the portfolio data to the Master Strategist, which
+autonomously decides which sub-agents to invoke.
 
 The orchestrator manages:
 1. MCP server lifecycle (connect/disconnect)
 2. Building the portfolio brief for the strategist
 3. Progress reporting via WebSocket
-4. Error handling and graceful degradation
+4. Error handling (fail-fast if MCP is unavailable)
 """
 
 import asyncio
@@ -20,7 +20,7 @@ from typing import Callable, Optional
 from agents import Runner, RunConfig
 
 from backend.models.portfolio import Portfolio, Holding, HoldingType
-from backend.models.agent_outputs import FullAnalysisResult, PortfolioRecommendation
+from backend.models.agent_outputs import FullAnalysisResult, PortfolioRecommendation, StockAnalysisResult
 from backend.agents.master_strategist import create_master_strategist
 from backend.tools.mcp_servers import get_fmp_mcp
 
@@ -33,6 +33,9 @@ class PortfolioOrchestrator:
 
     The Master Strategist (GPT-5.4) is the central intelligence — it decides
     which sub-agents to call, when, and how to synthesise the results.
+
+    This orchestrator is MCP-only: analysis fails immediately if the FMP MCP
+    server cannot be connected.
     """
 
     def __init__(self, progress_callback: Optional[Callable] = None):
@@ -118,6 +121,17 @@ class PortfolioOrchestrator:
         """
         full_result = FullAnalysisResult(
             portfolio_summary=portfolio.summary(),
+            holdings_analyses=[
+                StockAnalysisResult(
+                    ticker=h.ticker,
+                    name=h.name,
+                    holding_type=h.holding_type.value,
+                    current_value=h.current_value,
+                    allocation_pct=h.allocation_pct,
+                    profit_loss_pct=h.profit_loss_pct,
+                )
+                for h in portfolio.holdings
+            ],
         )
 
         await self._report_progress(
@@ -135,7 +149,7 @@ class PortfolioOrchestrator:
             10,
         )
 
-        # Try to connect with FMP MCP server, fall back to local tools
+        # Strict MCP-only mode: fail immediately if MCP cannot be reached.
         try:
             async with get_fmp_mcp() as fmp_server:
                 await self._report_progress(
@@ -145,16 +159,13 @@ class PortfolioOrchestrator:
                 )
                 strategist = create_master_strategist(mcp_servers=[fmp_server])
                 result = await self._run_strategist(strategist, brief)
-
         except Exception as mcp_error:
-            logger.warning(f"FMP MCP server unavailable, using local tools: {mcp_error}")
             await self._report_progress(
                 "MCP",
-                "⚠️ FMP MCP unavailable — using local tools (limited data)",
-                15,
+                "❌ FMP MCP connection failed — aborting analysis (MCP-only mode)",
+                100,
             )
-            strategist = create_master_strategist(mcp_servers=None)
-            result = await self._run_strategist(strategist, brief)
+            raise RuntimeError(f"FMP MCP connection failed: {mcp_error}") from mcp_error
 
         # Store the recommendation
         if result:
@@ -179,24 +190,41 @@ class PortfolioOrchestrator:
         brief: str,
     ) -> Optional[PortfolioRecommendation]:
         """Run the Master Strategist agent with the portfolio brief."""
-        try:
-            await self._report_progress(
-                "Master Strategist",
-                "🧠 GPT-5.4 is orchestrating specialist agents...",
-                20,
-            )
+        await self._report_progress(
+            "Master Strategist",
+            "🧠 GPT-5.4 is orchestrating specialist agents...",
+            20,
+        )
 
-            result = await Runner.run(
-                strategist,
-                brief,
-            )
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                result = await Runner.run(
+                    strategist,
+                    brief,
+                )
 
-            if result and result.final_output:
-                return result.final_output
-            else:
+                if result and result.final_output:
+                    return result.final_output
+
                 logger.error("Master Strategist returned no output")
                 return None
 
-        except Exception as e:
-            logger.error(f"Master Strategist execution failed: {e}", exc_info=True)
-            return None
+            except Exception as e:
+                error_text = str(e).lower()
+                is_rate_limited = "rate limit" in error_text or "429" in error_text
+                if is_rate_limited and attempt < max_attempts:
+                    backoff = 2 ** attempt
+                    logger.warning(
+                        "Master Strategist hit rate limit (attempt %s/%s). Retrying in %ss.",
+                        attempt,
+                        max_attempts,
+                        backoff,
+                    )
+                    await asyncio.sleep(backoff)
+                    continue
+
+                logger.error(f"Master Strategist execution failed: {e}", exc_info=True)
+                return None
+
+        return None

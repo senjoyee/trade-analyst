@@ -132,6 +132,9 @@ class StockAnalysisResult(BaseModel):
     ticker: str
     name: str = ""
     holding_type: str = "stock"
+    current_value: float = 0.0
+    allocation_pct: float = 0.0
+    profit_loss_pct: float = 0.0
     fundamental: Optional[FundamentalAnalysis] = None
     technical: Optional[TechnicalAnalysis] = None
     sentiment: Optional[NewsSentimentAnalysis] = None

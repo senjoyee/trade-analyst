@@ -9,17 +9,17 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from agents.mcp import MCPServerSse
+from agents.mcp import MCPServerStreamableHttp
 
 from backend.config import FMP_MCP_URL, FMP_API_KEY
 
 logger = logging.getLogger(__name__)
 
 # Singleton MCP server instance (reused across agent runs)
-_fmp_mcp_server: Optional[MCPServerSse] = None
+_fmp_mcp_server: Optional[MCPServerStreamableHttp] = None
 
 
-def create_fmp_mcp_server() -> MCPServerSse:
+def create_fmp_mcp_server() -> MCPServerStreamableHttp:
     """
     Create an FMP MCP server connection.
 
@@ -27,27 +27,19 @@ def create_fmp_mcp_server() -> MCPServerSse:
     specific toolsets (search, company, statements, quotes, news, etc.)
     at runtime via meta-tools.
     """
-    headers = {
-        "Content-Type": "application/json",
-    }
-
     # For the hosted instance, the FMP API key is passed per-session
-    # via the config query parameter
-    import base64
-    import json
-
-    session_config = {"FMP_ACCESS_TOKEN": FMP_API_KEY}
-    config_b64 = base64.b64encode(json.dumps(session_config).encode()).decode()
-
-    url = f"{FMP_MCP_URL}?config={config_b64}"
+    url = f"{FMP_MCP_URL}?apikey={FMP_API_KEY}"
 
     logger.info(f"Creating FMP MCP server connection: {FMP_MCP_URL}")
 
-    return MCPServerSse(
+    return MCPServerStreamableHttp(
         params={
             "url": url,
-            "headers": headers,
             "timeout": 30,
+            "sse_read_timeout": 300,
+            # Some servers may reject the best-effort initialized notification
+            # while still supporting subsequent MCP requests.
+            "ignore_initialized_notification_failure": True,
         }
     )
 

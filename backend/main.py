@@ -83,5 +83,6 @@ if __name__ == "__main__":
         host=APP_HOST,
         port=APP_PORT,
         reload=True,
+        reload_excludes=["logs/*", "data/*", "*.db", "*.log"],
         log_level=LOG_LEVEL.lower(),
     )

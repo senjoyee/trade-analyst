@@ -541,6 +541,13 @@ body {
     white-space: nowrap;
 }
 
+.holdings-table td.holding-name {
+    white-space: normal;
+    min-width: 240px;
+    max-width: 360px;
+    line-height: 1.35;
+}
+
 .holdings-table tbody tr {
     cursor: pointer;
     transition: background var(--duration-fast);

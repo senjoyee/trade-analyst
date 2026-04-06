@@ -220,18 +220,22 @@
         });
 
         tbody.innerHTML = rows.map(row => {
-            const pnlClass = (row.analysis?.analysis?.profit_loss_pct || 0) >= 0 ? 'positive' : 'negative';
+            const holdingType = row.analysis?.holding_type || row.analysis?.analysis?.holding_type || '—';
+            const currentValue = row.analysis?.current_value ?? row.analysis?.analysis?.current_value;
+            const allocationPct = row.current_allocation ?? row.analysis?.allocation_pct ?? row.analysis?.analysis?.allocation_pct;
+            const profitLossPct = row.analysis?.profit_loss_pct ?? row.analysis?.analysis?.profit_loss_pct;
+            const pnlClass = (profitLossPct || 0) >= 0 ? 'positive' : 'negative';
             const actionColor = window.ACTION_COLORS[row.action] || '#6b7280';
             const show = currentFilter === 'all' || row.action === currentFilter;
 
             return `
                 <tr data-ticker="${row.ticker}" data-action="${row.action}" style="display:${show ? '' : 'none'}">
                     <td class="ticker">${row.ticker}</td>
-                    <td>${truncate(row.name, 24)}</td>
-                    <td>${row.analysis?.holding_type || '—'}</td>
-                    <td>${row.current_allocation ? formatCurrency(row.current_allocation) : '—'}</td>
-                    <td>${row.current_allocation?.toFixed(1) || '—'}%</td>
-                    <td class="${pnlClass}">${row.analysis?.analysis?.profit_loss_pct?.toFixed(1) || '—'}%</td>
+                    <td class="holding-name" title="${escapeHtml(row.name || '—')}">${row.name || '—'}</td>
+                    <td>${holdingType}</td>
+                    <td>${typeof currentValue === 'number' ? formatCurrency(currentValue) : '—'}</td>
+                    <td>${typeof allocationPct === 'number' ? `${allocationPct.toFixed(1)}%` : '—'}</td>
+                    <td class="${pnlClass}">${typeof profitLossPct === 'number' ? `${profitLossPct.toFixed(1)}%` : '—'}</td>
                     <td>${row.analysis?.fundamental?.valuation_verdict || '—'}</td>
                     <td>${row.analysis?.technical?.trend || '—'}</td>
                     <td>${row.analysis?.sentiment?.overall_sentiment || '—'}</td>
@@ -441,6 +445,15 @@
     function truncate(str, len) {
         if (!str) return '—';
         return str.length > len ? str.substring(0, len) + '…' : str;
+    }
+
+    function escapeHtml(value) {
+        return String(value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 
     // ─── Boot ────────────────────────────────────────────
