@@ -49,3 +49,9 @@ CACHE_TTL_PRICE = 3600           # 1 hour for price data
 CACHE_TTL_FUNDAMENTALS = 86400   # 24 hours for fundamentals
 CACHE_TTL_NEWS = 1800            # 30 minutes for news
 CACHE_TTL_MACRO = 7200           # 2 hours for macro data
+
+# ─── Trading212 ───────────────────────────────────────────
+TRADING212_LIVE_API_KEY = os.getenv("TRADING212_LIVE_API_KEY", "")
+TRADING212_LIVE_API_SECRET = os.getenv("TRADING212_LIVE_API_SECRET", "")
+TRADING212_DEMO_API_KEY = os.getenv("TRADING212_DEMO_API_KEY", "")
+TRADING212_DEMO_API_SECRET = os.getenv("TRADING212_DEMO_API_SECRET", "")
